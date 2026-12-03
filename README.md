@@ -10,12 +10,15 @@
 ## 1. Установка зависимостей (Arch Linux)
 
 ```bash
-sudo pacman -S python tk        # tk обязателен — это GUI (окно с логом)
-pip install pystray pillow      # опционально — иконка в системном трее
+sudo pacman -S python tk xorg-xhost   # tk — GUI, xorg-xhost — доступ к окну под sudo
+# Опционально — иконка в системном трее. На Arch pip системный (PEP 668),
+# поэтому ставьте через pacman или venv, НЕ обычным pip:
+sudo pacman -S python-pystray python-pillow
+# либо: python -m venv .venv && .venv/bin/pip install pystray pillow
 ```
 
 Без `pystray`/`pillow` всё работает — просто не будет трей-иконки.
-Без `tk` запуск невозможен (импортируется `tkinter`).
+Без `tk` сервер тоже работает — он запустится в **headless-режиме** (логи в консоль, веб-интерфейс на http://localhost:8080).
 
 ## 2. Настройка
 

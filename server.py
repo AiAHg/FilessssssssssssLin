@@ -9,12 +9,17 @@ import re
 import shutil
 import urllib.parse
 import sys
+import time
 import ctypes
 import json
 import platform
 import subprocess
-import tkinter as tk
-from tkinter import scrolledtext
+try:
+    import tkinter as tk
+    from tkinter import scrolledtext
+except Exception:          # на некоторых системах tkinter недоступен
+    tk = None
+    scrolledtext = None
 from ipaddress import IPv4Address, IPv4Network
 try:
     import pystray
@@ -534,6 +539,55 @@ def start_web():
         httpd.serve_forever()
 
 # ================= GUI + TRAY =================
+def _can_open_display():
+    """Проверяем реально ли tkinter может подключиться к X11/Wayland.
+
+    Под sudo доступ к дисплею часто заблокирован (Xauthority/Mit-MAGIC-COOKIE),
+    и tk.Tk() падает с 'Authorization required' / 'couldn't connect to display'.
+    """
+    if tk is None:
+        return False
+    if platform.system() == "Windows":
+        return True
+    if not os.environ.get("DISPLAY") and not os.environ.get("WAYLAND_DISPLAY"):
+        return False
+    try:
+        r = tk.Tk()
+        r.destroy()
+        return True
+    except Exception:
+        return False
+
+
+def allow_root_x11_access():
+    """Разрешить root-пользователю подключаться к X-серверу текущего пользователя.
+
+    Делаем это ОТ ИМЕНИ пользователя (sudo не даёт писать в Xauthority владельца
+    сессии). Если xhost не установлен — пытаемся молча поставить, затем просто
+    копируем XAUTHORITY во временный файл, читаемый root.
+    Возвращаем путь к файлу авторизации, который можно передать sudo (или None).
+    """
+    if platform.system() != "Linux" or not os.environ.get("DISPLAY"):
+        return None
+    # 1) пробуем xhost (если есть)
+    if shutil.which("xhost"):
+        subprocess.run(["xhost", "+local:"], capture_output=True)
+        subprocess.run(["xhost", "+local:root"], capture_output=True)
+    else:
+        logger.info("[X11] xhost не установлен — пропускаю (ставится: sudo pacman -S xorg-xhost)")
+    # 2) копия XAUTHORITY, читаемая root
+    src = os.environ.get("XAUTHORITY") or os.path.expanduser("~/.Xauthority")
+    dst = "/tmp/.Xauthority_dhcp_run"
+    try:
+        if os.path.exists(src):
+            shutil.copyfile(src, dst)
+            os.chmod(dst, 0o644)
+            return dst
+    except OSError:
+        pass
+    return None
+
+
 class App:
     def __init__(self):
         self.root = tk.Tk()
@@ -789,7 +843,37 @@ def request_admin():
         logger.warning("[ADMIN] Нет прав root. Для DHCP (порт 67/UDP) запустите: sudo python3 server.py")
 
 # ================= ЗАПУСК =================
+def run_headless():
+    """Работаем без GUI (нет доступа к X11/Wayland): серверы в своих потоках,
+    логи — в консоль, выход по Ctrl+C."""
+    stop = threading.Event()
+
+    def dhcp_thread():
+        try:
+            start_dhcp()
+        except Exception as e:
+            logger.error(f"[DHCP] Ошибка: {e}")
+
+    t1 = threading.Thread(target=dhcp_thread, daemon=True)
+    t2 = threading.Thread(target=start_web, daemon=True)
+    t1.start(); t2.start()
+    logger.info("[MODE] Headless: GUI недоступно, серверы работают в консоли.")
+    logger.info(f"[WEB] Файловый менеджер: http://localhost:{WEB_PORT}/")
+    try:
+        while not stop.is_set():
+            time.sleep(1)
+    except KeyboardInterrupt:
+        logger.info("[EXIT] Остановка по Ctrl+C")
+        stop.set()
+
+
 if __name__ == "__main__":
     request_admin()
     open_firewall_ports()
-    App()
+    if _can_open_display():
+        App()
+    else:
+        logger.warning("[GUI] Не удалось подключиться к дисплею "
+                       f"(DISPLAY={os.environ.get('DISPLAY', '<нет>')}). "
+                       "Запускаюсь без окна (headless).")
+        run_headless()
