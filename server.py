@@ -11,12 +11,18 @@ import urllib.parse
 import sys
 import ctypes
 import json
+import platform
 import subprocess
 import tkinter as tk
 from tkinter import scrolledtext
 from ipaddress import IPv4Address, IPv4Network
-import pystray
-from PIL import Image, ImageDraw
+try:
+    import pystray
+    from PIL import Image, ImageDraw
+except Exception:
+    pystray = None
+    Image = None
+    ImageDraw = None
 
 # ================= НАСТРОЙКИ =================
 NETWORK = IPv4Network('10.154.147.0/24')
@@ -88,9 +94,20 @@ def send_reply(sock, reply):
         except OSError:
             pass
 
+def unicast_reply(sock, reply, ip):
+    """Ответ конкретному клиенту (полезно на Linux, где широковещание часто отсекается)."""
+    try:
+        sock.sendto(reply, (ip, 68))
+    except OSError:
+        pass
+
 def dhcp_worker(data, addr, sock):
     try:
         if len(data) < 240:
+            return
+        # не отвечаем на запросы с нулевым client IP (обычно это ретрансляции/DHCPv6-solicit)
+        ciaddr = data[12:16]
+        if ciaddr != b"\x00\x00\x00\x00":
             return
         mac = ":".join(f"{b:02x}" for b in data[28:34])
         msg_type = get_msg_type(data)
@@ -109,7 +126,10 @@ def dhcp_worker(data, addr, sock):
                     return
                 leases[mac] = ip
                 used_ips.add(ip)
-            send_reply(sock, build_dhcp_reply(data, ip, 2))
+            reply = build_dhcp_reply(data, ip, 2)
+            send_reply(sock, reply)
+            if addr[0] and addr[0] != "0.0.0.0":
+                unicast_reply(sock, reply, addr[0])
             logger.info(f"OFFER {ip} -> {mac}")
         elif msg_type == 3:
             requested_ip = None
@@ -124,7 +144,10 @@ def dhcp_worker(data, addr, sock):
                 i += 2 + ln
             ip = leases.get(mac, requested_ip)
             if ip:
-                send_reply(sock, build_dhcp_reply(data, ip, 5))
+                reply = build_dhcp_reply(data, ip, 5)
+                send_reply(sock, reply)
+                if addr[0] and addr[0] != "0.0.0.0":
+                    unicast_reply(sock, reply, addr[0])
                 logger.info(f"ACK {ip} -> {mac}")
     except Exception as e:
         logger.exception(f"Ошибка DHCP: {e}")
@@ -141,21 +164,43 @@ def start_dhcp():
 
 # ================= FIREWALL =================
 def open_firewall_ports():
-    rules = [
-        ("DHCP Server UDP 67", "UDP", "67"),
-        ("DHCP Web TCP 8080", "TCP", "8080"),
-    ]
-    for name, proto, port in rules:
-        subprocess.run(
-            f'netsh advfirewall firewall delete rule name="{name}"',
-            shell=True, capture_output=True
-        )
-        subprocess.run(
-            f'netsh advfirewall firewall add rule name="{name}" '
-            f'dir=in action=allow protocol={proto} localport={port}',
-            shell=True, capture_output=True
-        )
-        logger.info(f"[FIREWALL] Открыт порт {proto} {port}")
+    if platform.system() == "Windows":
+        rules = [
+            ("DHCP Server UDP 67", "UDP", "67"),
+            ("DHCP Web TCP 8080", "TCP", "8080"),
+        ]
+        for name, proto, port in rules:
+            subprocess.run(
+                f'netsh advfirewall firewall delete rule name="{name}"',
+                shell=True, capture_output=True
+            )
+            subprocess.run(
+                f'netsh advfirewall firewall add rule name="{name}" '
+                f'dir=in action=allow protocol={proto} localport={port}',
+                shell=True, capture_output=True
+            )
+            logger.info(f"[FIREWALL] Открыт порт {proto} {port}")
+    else:
+        # Linux: пытаемся открыть порты через firewalld (если он запущен)
+        try:
+            r = subprocess.run(["firewall-cmd", "--state"],
+                               capture_output=True, text=True, timeout=5)
+            if r.stdout.strip() == "running":
+                for proto, port in (("udp", "67"), ("tcp", str(WEB_PORT))):
+                    subprocess.run(["firewall-cmd", "--add-port", f"{port}/{proto}"],
+                                   capture_output=True, timeout=10)
+                    subprocess.run(["firewall-cmd", "--permanent",
+                                    "--add-port", f"{port}/{proto}"],
+                                   capture_output=True, timeout=10)
+                subprocess.run(["firewall-cmd", "--reload"],
+                               capture_output=True, timeout=10)
+                logger.info("[FIREWALL] Порты открыты через firewalld")
+            else:
+                logger.info("[FIREWALL] firewalld не запущен — открытие портов не требуется")
+        except FileNotFoundError:
+            logger.info("[FIREWALL] firewalld не установлен — пропускаем (проверьте iptables/nft manually)")
+        except Exception as e:
+            logger.warning(f"[FIREWALL] Не удалось настроить файрвол: {e}")
 
 def get_local_ip():
     try:
@@ -648,15 +693,22 @@ class App:
             self.root.after(0, lambda: self.status.config(text="WEB ошибка", fg="red"))
 
     def setup_tray(self):
-        img = Image.new('RGB', (64, 64), (30, 100, 200))
-        d = ImageDraw.Draw(img)
-        d.rectangle([16, 16, 48, 48], fill=(255, 255, 255))
-        menu = pystray.Menu(
-            pystray.MenuItem("Показать окно", self.show_window, default=True),
-            pystray.MenuItem("Выход", self.quit_from_tray),
-        )
-        self.tray_icon = pystray.Icon("dhcp_server", img, "DHCP + Файлы", menu)
-        threading.Thread(target=self.tray_icon.run, daemon=True).start()
+        if Image is None or pystray is None:
+            logger.info("[TRAY] pystray/PIL не установлены — трей отключен")
+            return
+        try:
+            img = Image.new('RGB', (64, 64), (30, 100, 200))
+            d = ImageDraw.Draw(img)
+            d.rectangle([16, 16, 48, 48], fill=(255, 255, 255))
+            menu = pystray.Menu(
+                pystray.MenuItem("Показать окно", self.show_window, default=True),
+                pystray.MenuItem("Выход", self.quit_from_tray),
+            )
+            self.tray_icon = pystray.Icon("dhcp_server", img, "DHCP + Файлы", menu)
+            threading.Thread(target=self.tray_icon.run, daemon=True).start()
+        except Exception as e:
+            logger.warning(f"[TRAY] Не удалось запустить трей: {e}")
+            self.tray_icon = None
 
     def show_window(self):
         self.root.after(0, lambda: (self.root.deiconify(), self.root.lift(), self.root.focus_force()))
@@ -672,21 +724,69 @@ class App:
         if self.tray_icon: self.tray_icon.stop()
         self.root.destroy()
 
-# ================= ПРАВА АДМИНИСТРАТОРА =================
+# ================= ПРАВА АДМИНИСТРАТОРА / ROOT =================
 def is_admin():
+    if platform.system() == "Windows":
+        try:
+            return bool(ctypes.windll.shell32.IsUserAnAdmin())
+        except Exception:
+            return False
+    # Linux/macOS: для портов <1024 (DHCP 67/UDP) нужны права root
     try:
-        return ctypes.windll.shell32.IsUserAnAdmin()
+        return os.geteuid() == 0
     except Exception:
-        return False
+        return True
 
 def request_admin():
-    if not is_admin():
-        ctypes.windll.shell32.ShellExecuteW(
-            None, "runas", sys.executable,
-            " ".join([f'"{os.path.abspath(sys.argv[0])}"'] + [f'"{a}"' for a in sys.argv[1:]]),
-            None, 1
-        )
-        sys.exit(0)
+    if is_admin():
+        return
+    if platform.system() == "Windows":
+        try:
+            ctypes.windll.shell32.ShellExecuteW(
+                None, "runas", sys.executable,
+                " ".join([f'"{os.path.abspath(sys.argv[0])}"'] + [f'"{a}"' for a in sys.argv[1:]]),
+                None, 1
+            )
+            sys.exit(0)
+        except Exception:
+            logger.warning("[ADMIN] Не удалось запросить права администратора")
+    else:
+        # Linux: перезапуск через pkexec (графический sudo) или sudo в терминале
+        script = os.path.abspath(sys.argv[0])
+        args = sys.argv[1:]
+        candidates = []
+        if getattr(sys, 'frozen', False):
+            candidates.append([script] + args)          # собранный бинарник
+        if shutil.which("python3"):
+            candidates.append(["python3", script] + args)
+        elif shutil.which("python"):
+            candidates.append(["python", script] + args)
+        for base in candidates:
+            for launcher in ("pkexec", "sudo"):
+                cmd = [launcher] + base
+                try:
+                    if launcher == "pkexec":
+                        subprocess.Popen(cmd)
+                    else:
+                        # открываем терминал, чтобы sudo мог спросить пароль
+                        term = None
+                        for t in ("x-terminal-emulator", "gnome-terminal", "konsole",
+                                  "xfce4-terminal", "kitty", "alacritty", "xterm"):
+                            if shutil.which(t):
+                                term = t
+                                break
+                        if term is None:
+                            continue
+                        if term == "gnome-terminal":
+                            full = [term, "--"] + cmd
+                        else:
+                            full = [term, "-e", " ".join(f"'{c}'" for c in cmd)]
+                        subprocess.Popen(full)
+                    logger.info(f"[ADMIN] Перезапуск с правами root через {launcher}...")
+                    sys.exit(0)
+                except Exception:
+                    continue
+        logger.warning("[ADMIN] Нет прав root. Для DHCP (порт 67/UDP) запустите: sudo python3 server.py")
 
 # ================= ЗАПУСК =================
 if __name__ == "__main__":

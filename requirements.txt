@@ -1,0 +1,6 @@
+# Необязательные зависимости для Linux (Arch):
+# tkinter     -> sudo pacman -S tk            (обязателен для GUI)
+# pystray     -> pip install pystray          (трей-иконка, необязательно)
+# Pillow      -> pip install pillow           (нужен только для трея)
+pystray
+pillow

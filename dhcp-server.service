@@ -1,0 +1,15 @@
+[Unit]
+Description=DHCP + Web file server (server.py)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# Положите проект, например, в /opt/dhcp-server и скорректируйте пути
+WorkingDirectory=/opt/dhcp-server
+ExecStart=/usr/bin/python3 /opt/dhcp-server/server.py
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
